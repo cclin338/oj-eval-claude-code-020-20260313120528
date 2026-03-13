@@ -20,8 +20,9 @@ static int free_counts[MAX_RANK + 1]; // Count of free blocks for each rank
 
 // Page metadata: track allocation status and rank
 typedef struct {
-    int rank;      // Current rank of this page (0 if part of larger block)
+    int rank;      // Rank of the block starting at this page (or rank of block this belongs to)
     int allocated; // 1 if allocated, 0 if free
+    int is_block_start; // 1 if this is the start of a block
 } page_meta_t;
 
 static page_meta_t *page_metadata = NULL;
@@ -45,6 +46,18 @@ static inline void *get_page_ptr(int idx) {
 // Helper: calculate number of pages for a given rank
 static inline int pages_for_rank(int rank) {
     return 1 << (rank - 1);
+}
+
+// Helper: mark all pages in a block with rank info
+static inline void mark_block(int page_idx, int rank, int allocated) {
+    int pages = pages_for_rank(rank);
+    for (int i = 0; i < pages; i++) {
+        if (page_idx + i < total_pages) {
+            page_metadata[page_idx + i].rank = rank;
+            page_metadata[page_idx + i].allocated = allocated;
+            page_metadata[page_idx + i].is_block_start = (i == 0) ? 1 : 0;
+        }
+    }
 }
 
 // Helper: add page to free list (doubly linked for O(1) removal)
@@ -71,24 +84,6 @@ static inline void remove_node_from_free_list(int rank, free_node_t *node) {
         node->next->prev = node->prev;
     }
     free_counts[rank]--;
-}
-
-// Helper: remove page from free list by index
-static inline int remove_from_free_list(int rank, int page_idx) {
-    void *target = get_page_ptr(page_idx);
-    free_node_t *node = (free_node_t *)target;
-
-    // Check if this node is actually in a free list by checking if it's reachable
-    // We need to verify it's in the list before removing
-    free_node_t *curr = free_lists[rank];
-    while (curr != NULL) {
-        if (curr == node) {
-            remove_node_from_free_list(rank, node);
-            return 1;
-        }
-        curr = curr->next;
-    }
-    return 0;
 }
 
 // Helper: get buddy index
@@ -120,6 +115,7 @@ int init_page(void *p, int pgcount) {
     for (int i = 0; i < total_pages; i++) {
         page_metadata[i].rank = 0;
         page_metadata[i].allocated = 0;
+        page_metadata[i].is_block_start = 0;
     }
 
     // Create initial free blocks by merging into largest possible ranks
@@ -131,8 +127,7 @@ int init_page(void *p, int pgcount) {
             int pages = pages_for_rank(rank);
             if (idx + pages <= total_pages && is_block_start(idx, rank)) {
                 // Mark this block as free at this rank
-                page_metadata[idx].rank = rank;
-                page_metadata[idx].allocated = 0;
+                mark_block(idx, rank, 0);
                 add_to_free_list(rank, idx);
                 idx += pages;
                 break;
@@ -172,14 +167,12 @@ void *alloc_pages(int rank) {
         int buddy_idx = page_idx + pages;
 
         // Add buddy to free list
-        page_metadata[buddy_idx].rank = found_rank;
-        page_metadata[buddy_idx].allocated = 0;
+        mark_block(buddy_idx, found_rank, 0);
         add_to_free_list(found_rank, buddy_idx);
     }
 
     // Mark as allocated
-    page_metadata[page_idx].rank = rank;
-    page_metadata[page_idx].allocated = 1;
+    mark_block(page_idx, rank, 1);
 
     return get_page_ptr(page_idx);
 }
@@ -194,13 +187,12 @@ int return_pages(void *p) {
         return -EINVAL;
     }
 
-    // Check if this is a valid allocated block
-    if (!page_metadata[page_idx].allocated) {
+    // Check if this is a valid allocated block start
+    if (!page_metadata[page_idx].allocated || !page_metadata[page_idx].is_block_start) {
         return -EINVAL;
     }
 
     int rank = page_metadata[page_idx].rank;
-    page_metadata[page_idx].allocated = 0;
 
     // Try to merge with buddy
     while (rank < MAX_RANK) {
@@ -210,8 +202,9 @@ int return_pages(void *p) {
         if (buddy_idx < 0 || buddy_idx >= total_pages) break;
         if (page_metadata[buddy_idx].allocated) break;
         if (page_metadata[buddy_idx].rank != rank) break;
+        if (!page_metadata[buddy_idx].is_block_start) break;
 
-        // Remove buddy from free list - since we know it's in the list, just remove it directly
+        // Remove buddy from free list
         free_node_t *buddy_node = (free_node_t *)get_page_ptr(buddy_idx);
         remove_node_from_free_list(rank, buddy_node);
 
@@ -220,10 +213,10 @@ int return_pages(void *p) {
             page_idx = buddy_idx;
         }
         rank++;
-        page_metadata[page_idx].rank = rank;
     }
 
-    // Add merged block to free list
+    // Mark merged block as free
+    mark_block(page_idx, rank, 0);
     add_to_free_list(rank, page_idx);
 
     return OK;
@@ -235,18 +228,8 @@ int query_ranks(void *p) {
         return -EINVAL;
     }
 
-    // Find the rank of the block this page belongs to
-    // Search from largest to smallest rank
-    for (int r = MAX_RANK; r >= 1; r--) {
-        int pages = pages_for_rank(r);
-        int block_start = (page_idx / pages) * pages;
-
-        if (page_metadata[block_start].rank == r) {
-            return r;
-        }
-    }
-
-    return 1; // Default to rank 1
+    // Return the rank stored in metadata
+    return page_metadata[page_idx].rank;
 }
 
 int query_page_counts(int rank) {
