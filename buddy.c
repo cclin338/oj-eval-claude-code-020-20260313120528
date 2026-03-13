@@ -12,9 +12,11 @@ static int total_pages = 0;
 // Free list for each rank
 typedef struct free_node {
     struct free_node *next;
+    struct free_node *prev;
 } free_node_t;
 
 static free_node_t *free_lists[MAX_RANK + 1]; // free_lists[1] to free_lists[16]
+static int free_counts[MAX_RANK + 1]; // Count of free blocks for each rank
 
 // Page metadata: track allocation status and rank
 typedef struct {
@@ -25,7 +27,7 @@ typedef struct {
 static page_meta_t *page_metadata = NULL;
 
 // Helper: get page index from pointer
-static int get_page_index(void *p) {
+static inline int get_page_index(void *p) {
     if (p < base_addr) return -1;
     long offset = (char *)p - (char *)base_addr;
     if (offset < 0 || offset % PAGE_SIZE != 0) return -1;
@@ -35,53 +37,68 @@ static int get_page_index(void *p) {
 }
 
 // Helper: get pointer from page index
-static void *get_page_ptr(int idx) {
+static inline void *get_page_ptr(int idx) {
     if (idx < 0 || idx >= total_pages) return NULL;
     return (char *)base_addr + idx * PAGE_SIZE;
 }
 
 // Helper: calculate number of pages for a given rank
-static int pages_for_rank(int rank) {
-    if (rank <= 0 || rank > MAX_RANK) return 0;
-    int pages = 1;
-    for (int i = 1; i < rank; i++) {
-        pages *= 2;
-    }
-    return pages;
+static inline int pages_for_rank(int rank) {
+    return 1 << (rank - 1);
 }
 
-// Helper: add page to free list
-static void add_to_free_list(int rank, int page_idx) {
+// Helper: add page to free list (doubly linked for O(1) removal)
+static inline void add_to_free_list(int rank, int page_idx) {
     void *p = get_page_ptr(page_idx);
     free_node_t *node = (free_node_t *)p;
     node->next = free_lists[rank];
+    node->prev = NULL;
+    if (free_lists[rank] != NULL) {
+        free_lists[rank]->prev = node;
+    }
     free_lists[rank] = node;
+    free_counts[rank]++;
 }
 
-// Helper: remove page from free list (returns 1 if found, 0 if not)
-static int remove_from_free_list(int rank, int page_idx) {
-    void *target = get_page_ptr(page_idx);
-    free_node_t **curr = &free_lists[rank];
+// Helper: remove specific node from free list (O(1) with doubly linked list)
+static inline void remove_node_from_free_list(int rank, free_node_t *node) {
+    if (node->prev != NULL) {
+        node->prev->next = node->next;
+    } else {
+        free_lists[rank] = node->next;
+    }
+    if (node->next != NULL) {
+        node->next->prev = node->prev;
+    }
+    free_counts[rank]--;
+}
 
-    while (*curr != NULL) {
-        if ((void *)(*curr) == target) {
-            *curr = (*curr)->next;
+// Helper: remove page from free list by index
+static inline int remove_from_free_list(int rank, int page_idx) {
+    void *target = get_page_ptr(page_idx);
+    free_node_t *node = (free_node_t *)target;
+
+    // Check if this node is actually in a free list by checking if it's reachable
+    // We need to verify it's in the list before removing
+    free_node_t *curr = free_lists[rank];
+    while (curr != NULL) {
+        if (curr == node) {
+            remove_node_from_free_list(rank, node);
             return 1;
         }
-        curr = &(*curr)->next;
+        curr = curr->next;
     }
     return 0;
 }
 
 // Helper: get buddy index
-static int get_buddy_index(int page_idx, int rank) {
+static inline int get_buddy_index(int page_idx, int rank) {
     int pages = pages_for_rank(rank);
-    int buddy_idx = page_idx ^ pages;
-    return buddy_idx;
+    return page_idx ^ pages;
 }
 
 // Helper: is this page index the start of a block at given rank?
-static int is_block_start(int page_idx, int rank) {
+static inline int is_block_start(int page_idx, int rank) {
     int pages = pages_for_rank(rank);
     return (page_idx % pages) == 0;
 }
@@ -90,14 +107,13 @@ int init_page(void *p, int pgcount) {
     base_addr = p;
     total_pages = pgcount;
 
-    // Initialize free lists
+    // Initialize free lists and counts
     for (int i = 0; i <= MAX_RANK; i++) {
         free_lists[i] = NULL;
+        free_counts[i] = 0;
     }
 
-    // Allocate metadata (we'll use some space from the memory pool)
-    // For simplicity, we use static allocation or external memory
-    // In this implementation, we'll track metadata separately
+    // Allocate metadata
     static page_meta_t metadata[128 * 1024 / 4]; // Max pages possible
     page_metadata = metadata;
 
@@ -146,7 +162,7 @@ void *alloc_pages(int rank) {
 
     // Get the block
     free_node_t *node = free_lists[found_rank];
-    free_lists[found_rank] = node->next;
+    remove_node_from_free_list(found_rank, node);
     int page_idx = get_page_index((void *)node);
 
     // Split down to the requested rank
@@ -195,8 +211,9 @@ int return_pages(void *p) {
         if (page_metadata[buddy_idx].allocated) break;
         if (page_metadata[buddy_idx].rank != rank) break;
 
-        // Remove buddy from free list
-        if (!remove_from_free_list(rank, buddy_idx)) break;
+        // Remove buddy from free list - since we know it's in the list, just remove it directly
+        free_node_t *buddy_node = (free_node_t *)get_page_ptr(buddy_idx);
+        remove_node_from_free_list(rank, buddy_node);
 
         // Merge: the lower address becomes the new block
         if (buddy_idx < page_idx) {
@@ -219,7 +236,7 @@ int query_ranks(void *p) {
     }
 
     // Find the rank of the block this page belongs to
-    // Search backwards to find the block start
+    // Search from largest to smallest rank
     for (int r = MAX_RANK; r >= 1; r--) {
         int pages = pages_for_rank(r);
         int block_start = (page_idx / pages) * pages;
@@ -237,12 +254,5 @@ int query_page_counts(int rank) {
         return -EINVAL;
     }
 
-    int count = 0;
-    free_node_t *curr = free_lists[rank];
-    while (curr != NULL) {
-        count++;
-        curr = curr->next;
-    }
-
-    return count;
+    return free_counts[rank];
 }
